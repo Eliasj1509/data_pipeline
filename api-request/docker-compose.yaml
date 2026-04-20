@@ -1,0 +1,158 @@
+x-superset-user: &superset-user root
+x-superset-volumes: &superset-volumes
+  # /app/pythonpath_docker will be appended to the PYTHONPATH in the final container
+  - ./docker:/app/docker
+  #- ./superset:/app/superset
+  - ./docker/superset_config.py:/app/pythonpath/superset_config.py
+
+services:
+  # Define el primer servicio de docker: la base de datos
+  base_datos:
+    # Define el nombre del contenedor
+    container_name: contenedor_postgres
+    # Versión de la imagen a usar
+    image: postgres:14.22
+    # Mapeo de puertos
+    ports:
+      # Bindea el puerto 5000 local al 5432 de docker
+      - 5000:5432
+    environment:
+      # Configura variables de entorno para la primera vez que se ejecuta el contenedor
+      POSTGRES_DB: base_datos
+      POSTGRES_USER: db_usuario
+      POSTGRES_PASSWORD: db_contrasena
+    volumes:
+      # Sin volumes, los datos viven dentro del contenedor, no localmente
+      # ./postgres/data: es la carpeta dentro de mi máquina
+      # /var/lib/postgresql/data: carpeta dentro del contenedor
+
+      # Los volumes sirven para guardar datos:
+      # La parte izquierda es donde realmente se guardan
+      # La parte derecha es donde el programa "escribe" o "lee", pero realmente guarda en la izquierda
+      - ./postgres/data:/var/lib/postgresql/data
+      # Copia el scrip de airflow_init.sql al contenedor. Postgres lo ejecuta al iniciar
+      - ./postgres/airflow_init.sql:/docker-entrypoint-initdb.d/airflow_init.sql
+      - ./postgres/superset-init.sql:/docker-entrypoint-initdb.d/superset-init.sql
+    networks:
+      # Se conecta a la red
+      - mi-red
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U base_datos"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+  
+  airflow:
+    container_name: contenedor_airflow
+    image: apache/airflow:3.2.0rc2
+    ports:
+      - 8000:8080
+    environment:
+      #AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: nombre de la variable
+      # Sección: DATABASE; Configuración: SQL_ALCHEMY_CONN
+      # postgresql+psycopg2: bd de postgres, psycopg2 como driver
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@base_datos:5432/airflow_base_datos
+    volumes:
+    # Airflow necesita un volumen para almacenar datos de consultas y logs internos
+    - ./airflow/dags:/opt/airflow/dags
+    # Para que reconozca el path de este código de python
+    - ./api-request:/opt/airflow/api-request
+    - /var/run/docker.sock:/var/run/docker.sock 
+    depends_on:
+      base_datos:
+        condition: service_healthy 
+    networks:
+      # Se conecta a la red
+      - mi-red
+    # Permite ejecutar comandos
+    # ejecuta migraciones de airflow
+    # Inicia airflow en modo standalone, útil para pruebas
+    # El > es para poner comandos de varias líneas
+    command: >
+      bash -c "airflow db migrate && airflow standalone"
+
+  dbt:
+    container_name: contenedor_dbt
+    image: ghcr.io/dbt-labs/dbt-postgres:1.9.latest
+    volumes:
+    # Para encontrar los dos archivos que hacen falta
+      - ./dbt:/usr/app/
+      - ./dbt:/usr/app/dbt
+    working_dir: /usr/app
+    environment:
+      DBT_PROFILES_DIR: "/usr/app/dbt"
+    depends_on:
+      base_datos:
+        condition: service_healthy
+    networks:
+      - mi-red
+    command: "run --project-dir dbt/mi_proyecto4"
+
+  superset:
+    env_file:
+      - path: docker/.env # default
+        required: true
+    image: apache/superset:3.0.0-py310
+    command: ["/app/docker/docker-bootstrap.sh", "app"]
+    restart: unless-stopped
+    ports:
+      - 8088:8088
+    user: *superset-user
+    depends_on:
+      superset-init:
+        condition: service_completed_successfully
+    
+    volumes: *superset-volumes
+    environment:
+      SUPERSET_LOG_LEVEL: "$(SUPERSET_LOG_LEVEL:-info)"
+      DATABASE_DB: "superset_base_datos"
+    networks:
+      - mi-red
+
+
+  superset-init:
+    image: apache/superset:3.0.0-py310
+    command: ["/app/docker/docker-init.sh"]
+    env_file:
+      - path: docker/.env # default
+        required: true
+    depends_on:
+      base_datos:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    user: *superset-user
+    volumes: *superset-volumes
+    healthcheck:
+      disable: true
+    environment:
+      SUPERSET_LOAD_EXAMPLES: "no"
+      SUPERSET_LOG_LEVEL: "$(SUPERSET_LOG_LEVEL:-info)"
+      DATABASE_DB: "superset_base_datos"
+    networks:
+      - mi-red
+
+  redis:
+    image: redis:7
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis:/data
+    depends_on:
+      # Sólo asegura que el contenedor base_datos se levante antes que el de airflow
+      - base_datos
+    networks:
+      # Se conecta a la red
+      - mi-red
+
+networks:
+  # Hace que los servicios (contenedores) se comuniquen entre sí usando nombres de servicio
+  mi-red:
+    # mi-red es una red privada entre contenedores
+    # Bridge: tipo de red estándar de docker
+    driver: bridge
+
+volumes:
+  redis:
+    external: false

@@ -1,0 +1,12 @@
+mi_proyecto4:
+  outputs:
+    dev:
+      dbname: base_datos
+      host: base_datos
+      password: db_contrasena
+      port: 5432
+      schema: dev
+      threads: 4
+      type: postgres
+      user: db_usuario
+  target: dev
